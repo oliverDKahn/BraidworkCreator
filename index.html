@@ -225,13 +225,13 @@
 
     <div class="field">
       <span class="label">Offset <span id="offset-val">0.100</span></span>
-      <input id="in-offset" type="range" min="0" max="0.2" step="0.005" value="0.1">
+      <input id="in-offset" type="range" min="0" max="0.3" step="0.005" value="0.1">
       <span class="hint">inset into dots</span>
     </div>
 
     <div class="field">
       <span class="label">Width <span id="width-val">0.100</span></span>
-      <input id="in-width" type="range" min="0.02" max="0.2" step="0.005" value="0.1">
+      <input id="in-width" type="range" min="0.02" max="0.3" step="0.005" value="0.1">
       <span class="hint">stroke, in cells</span>
     </div>
 
@@ -410,15 +410,17 @@
     return S.barriers.get(key(x, y)) || null;
   }
 
-  function pt(x, y) { return num(x) + "," + num(Y(y)); }
+  function pt(p) { return num(p[0]) + "," + num(Y(p[1])); }
+  function along(p, u, t) { return [p[0] + u[0] * t, p[1] + u[1] * t]; }
+  function unit(a, b) {
+    var dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy);
+    return [dx / l, dy / l];
+  }
 
-  // One SVG path per closed strand. A bounce is a cubic whose handles lie
-  // along the diagonals it arrives and leaves on, so it meets the straight
-  // runs either side without a kink. With handles of length k its apex sits
-  // 0.5 - 0.75k from the wall, which is solved for k.
+  // One SVG path per closed strand: trace the construction dots it visits,
+  // reduce that to a polyline, then round the polyline's corners.
   function celticLoops() {
     var seen = new Set(), loops = [];
-    var k = (0.5 - bounceReach()) / 0.75;
 
     for (var b = 0; b < H(); b++) {
       for (var a = 0; a < W(); a++) {
@@ -426,23 +428,169 @@
         if (seen.has(key(x0, y0))) continue;
 
         // a midpoint sits on whichever diagonal joins two construction dots
-        var x = x0, y = y0, dx = 1, dy = (a + b) % 2 === 1 ? 1 : -1;
-        var d = "M" + pt(x, y);
+        var x = x0, y = y0, dx = 1, dy = (a + b) % 2 === 1 ? 1 : -1, visits = [];
         do {
           seen.add(key(x, y));
           var nx = x + dx / 2, ny = y + dy / 2, wall = wallAt(nx, ny);
           var ex = wall === "v" ? -dx : dx, ey = wall === "h" ? -dy : dy;
-          var ox = nx + ex / 2, oy = ny + ey / 2;
-          d += wall
-            ? "C" + pt(x + dx * k, y + dy * k) + " " + pt(ox - ex * k, oy - ey * k) + " " + pt(ox, oy)
-            : "L" + pt(ox, oy);
-          x = ox; y = oy; dx = ex; dy = ey;
+          visits.push({ p: [nx, ny], wall: wall, din: [dx, dy], dout: [ex, ey] });
+          x = nx + ex / 2; y = ny + ey / 2; dx = ex; dy = ey;
         } while (x !== x0 || y !== y0);
 
-        loops.push(d + "Z");
+        loops.push(strandPath(strandPolyline(visits)));
       }
     }
     return loops;
+  }
+
+  /* A strand that bounces off two parallel walls in a row is in a channel one
+     unit wide -- the frame with a barrier row beside it, or two adjacent
+     barrier rows. Bouncing off each wall in turn would zigzag for no reason,
+     so instead it runs straight down the channel's centre line, which is the
+     line through the midpoints on that side of the walls. It joins and
+     leaves that line at a midpoint, turning 45 degrees there.
+
+     The result is a polyline whose corners are the bounces outside any
+     channel, plus the points where a strand enters, leaves, or turns between
+     channels. Crossings always fall on its straight stretches. */
+  function strandPolyline(visits) {
+    var n = visits.length, seq = [];
+    function at(i) { return visits[(i + n) % n]; }
+    function inChannel(i) {
+      var w = at(i).wall;
+      return !!w && (at(i - 1).wall === w || at(i + 1).wall === w);
+    }
+
+    for (var i = 0; i < n; i++) {
+      var v = visits[i];
+      if (!v.wall) {
+        seq.push({ p: v.p, cross: true });
+      } else if (!inChannel(i)) {
+        seq.push({ p: v.p, wall: v.wall });
+      } else {
+        // corners at the midpoints where the run starts and ends; a run that
+        // runs straight into a perpendicular one shares its corner with it
+        if (!(inChannel(i - 1) && at(i - 1).wall === v.wall)) seq.push({ p: along(v.p, v.din, -0.5) });
+        if (!inChannel(i + 1)) seq.push({ p: along(v.p, v.dout, 0.5) });
+      }
+    }
+    return seq;
+  }
+
+  /* Each corner is rounded by a cubic that starts and ends on the polyline,
+     tangent to it, so curves meet straights without a kink. A bounce's
+     tangent points sit on the midpoints either side of its wall, and its
+     handles are solved so the curve comes within bounceReach() of the wall.
+     Other corners get a circular-ish fillet.
+
+     Two corners sharing an edge can't both use more of it than there is, and
+     the stretch either side of a crossing has to stay straight for its
+     casing, so tangent lengths are trimmed to fit.
+
+     A strand that runs down one channel and back up the next turns 45
+     degrees, bounces, and turns 45 degrees again with no straight in
+     between. Rounded separately those three corners pinch into a point, so
+     that U-turn is rounded as one curve instead. */
+  var CHANNEL_TURN = 0.3, CHANNEL_CORNER = 0.5;   // fillet tangent lengths
+
+  function strandPath(seq) {
+    var idx = [], q = 2 * S.lw;   // straight length kept either side of a crossing
+    seq.forEach(function (s, i) { if (!s.cross) idx.push(i); });
+    var m = idx.length;
+
+    var cs = idx.map(function (i, j) {
+      var s = seq[i];
+      var uin = unit(seq[idx[(j + m - 1) % m]].p, s.p), uout = unit(s.p, seq[idx[(j + 1) % m]].p);
+      var t = s.wall ? Math.SQRT1_2
+            : uin[0] * uout[0] + uin[1] * uout[1] > 0.5 ? CHANNEL_TURN : CHANNEL_CORNER;
+      return { p: s.p, wall: s.wall, uin: uin, uout: uout, tin: t, tout: t };
+    });
+
+    cs.forEach(function (c, j) {
+      var next = cs[(j + 1) % m], first = null, last = null;
+      for (var i = (idx[j] + 1) % seq.length; i !== idx[(j + 1) % m]; i = (i + 1) % seq.length) {
+        if (!first) first = seq[i];
+        last = seq[i];
+      }
+      if (first) {
+        c.tout = Math.min(c.tout, Math.hypot(first.p[0] - c.p[0], first.p[1] - c.p[1]) - q);
+        next.tin = Math.min(next.tin, Math.hypot(next.p[0] - last.p[0], next.p[1] - last.p[1]) - q);
+      } else {
+        c.bare = true;   // nothing between this corner and the next
+        var len = Math.hypot(next.p[0] - c.p[0], next.p[1] - c.p[1]), sum = c.tout + next.tin;
+        if (sum > len) { c.tout *= len / sum; next.tin *= len / sum; }
+      }
+    });
+
+    // a bounce butted on both sides by channel turns is a U-turn: join the three
+    cs.forEach(function (c, j) {
+      var p = cs[(j + m - 1) % m], n = cs[(j + 1) % m];
+      if (c.wall && !p.wall && !n.wall && p.bare && c.bare) p.joined = c.joined = true;
+    });
+
+    // group the corners, starting on one that doesn't join its predecessor
+    // so no group wraps round the start of the path
+    var start = 0;
+    while (cs[(start + m - 1) % m].joined && start < m) start++;
+    var groups = [];
+    for (var j = 0; j < m; j++) {
+      var c = cs[(start + j) % m];
+      if (j && cs[(start + j + m - 1) % m].joined) groups[groups.length - 1].push(c);
+      else groups.push([c]);
+    }
+
+    var d = "";
+    groups.forEach(function (g, j) {
+      var c0 = g[0], c1 = g[g.length - 1];
+      var a = along(c0.p, c0.uin, -c0.tin), z = along(c1.p, c1.uout, c1.tout);
+      var bounce = g.filter(function (c) { return c.wall; })[0];
+      var h = bounce ? bounceHandle(a, along([0, 0], c0.uin, c0.tin), z, along([0, 0], c1.uout, c1.tout), bounce)
+                     : filletHandle(c0.uin, c1.uout);
+      d += (j ? "L" : "M") + pt(a) +
+           "C" + pt(along(a, c0.uin, h * c0.tin)) + " " + pt(along(z, c1.uout, -h * c1.tout)) + " " + pt(z);
+    });
+    return d + "Z";
+  }
+
+  // handle length, as a fraction of the tangent length, that best
+  // approximates a circular arc through this turn
+  function filletHandle(uin, uout) {
+    var turn = Math.acos(Math.max(-1, Math.min(1, uin[0] * uout[0] + uin[1] * uout[1])));
+    return 4 / 3 * Math.tan(turn / 4) / Math.tan(turn / 2);
+  }
+
+  // Handle fraction for a bounce curve from a to z, whose handles run along
+  // ta and tz (tangent directions scaled by their tangent lengths). Measured
+  // along the wall's normal, the curve gets closer to the wall the longer its
+  // handles, so bisect until its nearest point is bounceReach() from it.
+  function bounceHandle(a, ta, z, tz, bounce) {
+    var ax = bounce.wall === "h" ? 1 : 0, w = bounce.p[ax];
+    var s = bounce.uin[ax] > 0 ? 1 : -1;      // the strand heads toward the wall along s
+    var lo = 0, hi = 4;
+    for (var it = 0; it < 32; it++) {
+      var h = (lo + hi) / 2;
+      // how far past (wall - reach) the curve gets, in the direction of the wall
+      var over = cubicMax(s * (a[ax] - w), s * (a[ax] + ta[ax] * h - w),
+                          s * (z[ax] - tz[ax] * h - w), s * (z[ax] - w)) + bounceReach();
+      if (over > 0) hi = h; else lo = h;
+    }
+    return lo;
+  }
+
+  // the largest value a 1-D cubic Bezier takes on [0, 1]
+  function cubicMax(p0, p1, p2, p3) {
+    var a = -p0 + 3 * p1 - 3 * p2 + p3, b = 3 * p0 - 6 * p1 + 3 * p2, c = 3 * p1 - 3 * p0;
+    var ts = [0, 1];
+    if (Math.abs(a) < 1e-9) { if (Math.abs(b) > 1e-9) ts.push(-c / (2 * b)); }
+    else {
+      var disc = b * b - 3 * a * c;
+      if (disc >= 0) {
+        ts.push((-b + Math.sqrt(disc)) / (3 * a), (-b - Math.sqrt(disc)) / (3 * a));
+      }
+    }
+    return Math.max.apply(null, ts.filter(function (t) { return t >= 0 && t <= 1; }).map(function (t) {
+      return ((a * t + b) * t + c) * t + p0;
+    }));
   }
 
   // The loops are drawn as if nothing crossed; each crossing then lays a
@@ -451,7 +599,7 @@
   // casing so no seam shows where the two meet.
   function celticOver(cx, cy) {
     var dir = pairType(cx) === 0 ? 1 : -1;   // +1 runs along (1,1), -1 along (1,-1)
-    var h = S.lw, r = S.lw * 2;
+    var h = S.lw, r = S.lw * 1.25;
     return line("celtic celtic-halo", "", cx - h, cy - h * dir, cx + h, cy + h * dir) +
            line("celtic celtic-over", "", cx - r, cy - r * dir, cx + r, cy + r * dir);
   }
